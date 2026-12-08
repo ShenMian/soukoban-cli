@@ -130,6 +130,17 @@ fn json_output_matches_the_schema() {
     assert_eq!(summary["skipped_levels"], 1);
     assert!(summary["elapsed_ms"].is_number());
     assert!(summary.get("canonical").is_none());
+
+    let warnings = document["warnings"]
+        .as_array()
+        .expect("warnings is an array");
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0]
+            .as_str()
+            .expect("warnings are strings")
+            .contains("skipped level 1 of `broken.xsb`")
+    );
 }
 
 #[test]

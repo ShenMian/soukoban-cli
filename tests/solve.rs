@@ -93,7 +93,10 @@ fn json_output_matches_the_schema() {
     assert_eq!(result["search"]["strategy"], "quick");
     assert!(result["search"]["expansions"].is_u64());
     assert!(result["search"]["elapsed_ms"].is_number());
-    assert!(result["error"].is_null());
+    assert!(
+        result.get("error").is_none(),
+        "the dead error field must not be emitted"
+    );
 
     assert_eq!(document["summary"]["levels"], 1);
     assert_eq!(document["summary"]["solved"], 1);
