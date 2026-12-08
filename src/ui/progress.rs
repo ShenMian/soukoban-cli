@@ -10,9 +10,9 @@ use console::Term;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use soukoban::solver::{Node, Observer};
 
-use crate::cli::ProgressChoice;
+use crate::core::solve::SearchObserver;
 
-use super::Ui;
+use super::{ProgressMode, Ui};
 
 /// How often the progress message is refreshed while searching.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(80);
@@ -63,15 +63,15 @@ fn enabled(ui: &Ui) -> bool {
         return false;
     }
     match ui.progress() {
-        ProgressChoice::Always => true,
-        ProgressChoice::Never => false,
-        ProgressChoice::Auto => io::stderr().is_terminal(),
+        ProgressMode::Always => true,
+        ProgressMode::Never => false,
+        ProgressMode::Auto => io::stderr().is_terminal(),
     }
 }
 
 /// Returns whether progress must be drawn even without a terminal.
 fn forced(ui: &Ui) -> bool {
-    !ui.is_json() && ui.progress() == ProgressChoice::Always && !io::stderr().is_terminal()
+    !ui.is_json() && ui.progress() == ProgressMode::Always && !io::stderr().is_terminal()
 }
 
 /// A progress display that becomes a no-op when progress reporting is
@@ -339,11 +339,6 @@ impl<'a> SearchReporter<'a> {
         }
     }
 
-    /// Returns the number of nodes expanded so far.
-    pub const fn expansions(&self) -> u64 {
-        self.expansions
-    }
-
     fn refresh(&mut self) {
         if !self.enabled {
             return;
@@ -373,6 +368,12 @@ impl<'a> SearchReporter<'a> {
             self.reported = self.expansions;
             self.progress.set_totals();
         }
+    }
+}
+
+impl SearchObserver for SearchReporter<'_> {
+    fn expansions(&self) -> u64 {
+        self.expansions
     }
 }
 

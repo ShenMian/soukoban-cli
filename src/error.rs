@@ -1,8 +1,8 @@
 //! Error wrapping, rendering, and process exit codes.
 
-use std::{error::Error, fmt, io};
+use std::io;
 
-use crate::ui::Ui;
+use crate::{core::WithHint, ui::theme::Theme};
 
 /// The exit code of a normal run, including unsolved and timed out levels.
 pub const EXIT_SUCCESS: u8 = 0;
@@ -14,51 +14,17 @@ pub const EXIT_INTERRUPT: u8 = 130;
 /// A specialized `Result` type for command results.
 pub type Result<T> = anyhow::Result<T>;
 
-/// Attaches a `help:` hint to an error.
-pub fn with_hint(error: anyhow::Error, hint: impl Into<String>) -> anyhow::Error {
-    WithHint::wrap(error, hint)
-}
-
-/// An error wrapper carrying a hint for [`render`].
-#[derive(Debug)]
-struct WithHint {
-    error: anyhow::Error,
-    hint: String,
-}
-
-impl WithHint {
-    fn wrap(error: anyhow::Error, hint: impl Into<String>) -> anyhow::Error {
-        anyhow::Error::new(Self {
-            error,
-            hint: hint.into(),
-        })
-    }
-}
-
-impl fmt::Display for WithHint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.error.fmt(f)
-    }
-}
-
-impl Error for WithHint {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.error.source()
-    }
-}
-
-/// Renders an error chain to stderr.
-pub fn render(error: &anyhow::Error, ui: &mut Ui) -> io::Result<()> {
-    let style = ui.theme().error;
-    let label = ui.theme().label;
-    let accent = ui.theme().accent;
+/// Renders an error chain to `writer`.
+pub fn render(writer: &mut dyn io::Write, theme: &Theme, error: &anyhow::Error) -> io::Result<()> {
+    let style = theme.error;
+    let label = theme.label;
+    let accent = theme.accent;
 
     let hint = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<WithHint>())
-        .map(|with_hint| with_hint.hint.as_str());
+        .map(WithHint::hint);
 
-    let writer = ui.err();
     let mut chain = error.chain();
     let head = chain
         .next()
@@ -84,7 +50,10 @@ pub fn is_broken_pipe(error: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::{cli::Format, ui::theme::Glyphs};
+    use crate::{
+        core::with_hint,
+        ui::theme::{Glyphs, Theme},
+    };
 
     use super::*;
 
@@ -97,12 +66,12 @@ mod tests {
         )
         .context("could not load input");
 
-        let mut ui = Ui::buffered(Format::Human, Glyphs::Ascii);
-        render(&error, &mut ui).expect("rendering succeeds");
-        let (out, err) = ui.into_parts();
-        assert_eq!(out, "");
+        let mut buffer = Vec::new();
+        render(&mut buffer, &Theme::new(Glyphs::Ascii), &error).expect("rendering succeeds");
+        let text = String::from_utf8(buffer).expect("valid UTF-8");
+        let rendered = console::strip_ansi_codes(&text);
         assert_eq!(
-            err,
+            rendered,
             "error: could not load input\n  \
              caused by: failed to read `levels.xsb`\n  \
              caused by: file missing\n  \

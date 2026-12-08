@@ -1,8 +1,6 @@
 //! The `solve` command.
 
 use std::{
-    collections::BTreeMap,
-    num::NonZero,
     process::ExitCode,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -12,21 +10,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
-use soukoban::{
-    prelude::*,
-    solver::{Node, Observer, Solver},
-};
-
 use crate::{
-    app::{Cancellation, Ctx},
+    app::Ctx,
     cli::{Algorithm, Strategy},
-    error::{Result, with_hint},
-    input::{self, Input, LevelSpec, SelectedLevel},
+    core::{
+        input::{self, Input, LevelSpec, SelectedLevel},
+        solve::{self, SolveOptions, SolveStatus, resolve_jobs},
+    },
+    error::Result,
     ui::{
-        json,
-        progress::{Progress, SearchReporter},
-        render::{self, LevelReport, SearchStats, SolveOutcome, SolveSummary},
+        progress::Progress,
+        render::{self, SolveSummary, SolveView},
+        report,
     },
 };
 
@@ -67,11 +62,16 @@ pub struct Args {
 pub fn run(args: &Args, ctx: &mut Ctx) -> Result<ExitCode> {
     let selected = input::load_levels(&args.input, &args.level)?;
     let jobs = resolve_jobs(args.jobs).min(selected.len());
+    let options = SolveOptions {
+        algorithm: args.algorithm.into(),
+        strategy: args.strategy.into(),
+        timeout: args.timeout,
+    };
     let started = Instant::now();
     let (processed, interrupted) = if jobs > 1 {
-        solve_in_parallel(args, ctx, &selected, jobs)?
+        solve_in_parallel(ctx, &selected, jobs, &options)?
     } else {
-        solve_in_sequence(args, ctx, &selected)?
+        solve_in_sequence(ctx, &selected, &options)?
     };
     let elapsed = started.elapsed();
 
@@ -80,20 +80,11 @@ pub fn run(args: &Args, ctx: &mut Ctx) -> Result<ExitCode> {
     ctx.finish(interrupted)
 }
 
-/// Resolves the `--jobs` option into a number of worker threads.
-fn resolve_jobs(jobs: usize) -> usize {
-    if jobs == 0 {
-        thread::available_parallelism().map_or(1, NonZero::get)
-    } else {
-        jobs
-    }
-}
-
 /// Solves the selected levels one after another.
 fn solve_in_sequence<'a>(
-    args: &Args,
     ctx: &mut Ctx,
     selected: &'a [SelectedLevel],
+    options: &SolveOptions,
 ) -> Result<(Vec<Processed<'a>>, bool)> {
     let total = selected.len();
     let bar = Progress::new(&ctx.ui, total as u64, 1);
@@ -109,11 +100,12 @@ fn solve_in_sequence<'a>(
         // Levels that are already solved do not start a search, so their
         // statistics are never reported.
         let mut reporter = bar.begin_level(line.as_ref(), entry.number());
-        let Some(outcome) = solve_level(&entry.level, args, &ctx.cancel, &mut reporter)? else {
+        let Some(outcome) = solve::solve_level(&entry.level, options, &ctx.cancel, &mut reporter)?
+        else {
             interrupted = true;
             break;
         };
-        if matches!(outcome, SolveOutcome::Solved { .. }) {
+        if matches!(outcome, SolveStatus::Solved { .. }) {
             bar.suspend(|| ctx.ui.debug("solution replay verified"))?;
         }
         bar.set_completed(processed.len() as u64 + 1);
@@ -129,10 +121,10 @@ fn solve_in_sequence<'a>(
 /// thread, which keeps the results in selection order, so that neither the
 /// table nor the JSON document depend on which level finishes first.
 fn solve_in_parallel<'a>(
-    args: &Args,
     ctx: &mut Ctx,
     selected: &'a [SelectedLevel],
     jobs: usize,
+    options: &SolveOptions,
 ) -> Result<(Vec<Processed<'a>>, bool)> {
     let total = selected.len();
     let bar = Progress::new(&ctx.ui, total as u64, jobs);
@@ -161,17 +153,18 @@ fn solve_in_parallel<'a>(
                         break;
                     };
                     let mut reporter = bar.begin_level(line.as_ref(), entry.number());
-                    let outcome = match solve_level(&entry.level, args, &cancel, &mut reporter) {
-                        Ok(Some(outcome)) => outcome,
-                        // Stopped by the user; the level is not reported.
-                        Ok(None) => break,
-                        Err(error) => {
-                            // The collector reports the error and stops the
-                            // remaining workers.
-                            let _ = sender.send(Err(error));
-                            break;
-                        }
-                    };
+                    let outcome =
+                        match solve::solve_level(&entry.level, options, &cancel, &mut reporter) {
+                            Ok(Some(outcome)) => outcome,
+                            // Stopped by the user; the level is not reported.
+                            Ok(None) => break,
+                            Err(error) => {
+                                // The collector reports the error and stops the
+                                // remaining workers.
+                                let _ = sender.send(Err(error));
+                                break;
+                            }
+                        };
                     if sender.send(Ok((position, outcome))).is_err() {
                         break;
                     }
@@ -186,7 +179,7 @@ fn solve_in_parallel<'a>(
                     if failure.is_some() {
                         continue;
                     }
-                    if matches!(outcome, SolveOutcome::Solved { .. })
+                    if matches!(outcome, SolveStatus::Solved { .. })
                         && let Err(error) = bar.suspend(|| ctx.ui.debug("solution replay verified"))
                     {
                         failure = Some(error.into());
@@ -221,112 +214,7 @@ fn solve_in_parallel<'a>(
 /// A processed level of the current run.
 struct Processed<'a> {
     entry: &'a SelectedLevel,
-    outcome: SolveOutcome,
-}
-
-/// Solves one level, reporting its progress to `reporter`.
-///
-/// Returns `None` if the search was interrupted.
-fn solve_level(
-    level: &Level,
-    args: &Args,
-    cancel: &Cancellation,
-    reporter: &mut SearchReporter<'_>,
-) -> Result<Option<SolveOutcome>> {
-    if cancel.is_requested() {
-        return Ok(None);
-    }
-    if level.is_solved() {
-        return Ok(Some(SolveOutcome::AlreadySolved));
-    }
-
-    let solver = Solver::new(level.map().clone(), args.strategy.into());
-    if cancel.is_requested() {
-        return Ok(None);
-    }
-
-    let deadline = args
-        .timeout
-        .and_then(|timeout| Instant::now().checked_add(timeout));
-    let started = Instant::now();
-    let mut observer = (&mut *reporter, StopGuard::new(&solver, cancel, deadline));
-    let result = solver.search_with_observer(args.algorithm.into(), &mut observer);
-    let stats = SearchStats {
-        expansions: reporter.expansions(),
-        elapsed: started.elapsed(),
-    };
-
-    match result {
-        Ok(actions) => {
-            verify_solution(level, &actions)?;
-            Ok(Some(SolveOutcome::Solved { actions, stats }))
-        }
-        Err(SearchError::NoSolution) => Ok(Some(SolveOutcome::NoSolution { stats })),
-        Err(SearchError::Interrupted) => {
-            if cancel.is_requested() {
-                Ok(None)
-            } else {
-                Ok(Some(SolveOutcome::Timeout { stats }))
-            }
-        }
-    }
-}
-
-/// Replays the solution on the level as a defensive check.
-fn verify_solution(level: &Level, actions: &Actions) -> Result<()> {
-    let mut replay = level.clone();
-    let valid = replay
-        .execute_batch(actions.iter().map(Action::direction))
-        .is_ok()
-        && replay.is_solved();
-    if !valid {
-        return Err(with_hint(
-            anyhow::anyhow!("the solution returned by the solver is invalid"),
-            "this is a bug, please report it",
-        ));
-    }
-    Ok(())
-}
-
-/// Stops the solver when the cancellation flag is set or the deadline passes.
-struct StopGuard<'a> {
-    solver: &'a Solver,
-    cancel: &'a Cancellation,
-    deadline: Option<Instant>,
-    stopped: bool,
-}
-
-impl<'a> StopGuard<'a> {
-    const fn new(solver: &'a Solver, cancel: &'a Cancellation, deadline: Option<Instant>) -> Self {
-        Self {
-            solver,
-            cancel,
-            deadline,
-            stopped: false,
-        }
-    }
-
-    fn check(&mut self) {
-        if !self.stopped
-            && (self.cancel.is_requested()
-                || self
-                    .deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline))
-        {
-            self.stopped = true;
-            self.solver.request_stop();
-        }
-    }
-}
-
-impl Observer for StopGuard<'_> {
-    fn on_node_expanded(&mut self, _node: &Node) {
-        self.check();
-    }
-
-    fn on_successor(&mut self, _parent: &Node, _child: &Node) {
-        self.check();
-    }
+    outcome: SolveStatus,
 }
 
 /// Writes the results of the run.
@@ -337,26 +225,29 @@ fn render_results(
     total: usize,
     elapsed: Duration,
 ) -> Result<()> {
-    if ctx.ui.is_json() {
-        let body = build_body(args, processed, elapsed);
-        json::write(&mut ctx.ui, "solve", &body)?;
-        return Ok(());
-    }
-
-    let reports = processed
+    let views = processed
         .iter()
-        .map(|item| LevelReport {
+        .map(|item| SolveView {
             number: item.entry.number(),
             title: &item.entry.title,
             map: item.entry.level.map(),
+            metadata: item.entry.level.metadata(),
             outcome: &item.outcome,
         })
         .collect::<Vec<_>>();
 
-    if total == 1 && !reports.is_empty() {
+    if ctx.ui.is_json() {
+        let body = report::SolveBody::new(&views, elapsed, args.algorithm.id(), args.strategy.id());
+        report::write(&mut ctx.ui, "solve", &body)?;
+        return Ok(());
+    }
+
+    let theme = *ctx.ui.theme();
+    if total == 1 && !views.is_empty() {
         render::solve_detail(
-            &mut ctx.ui,
-            &reports[0],
+            ctx.ui.out(),
+            &theme,
+            &views[0],
             args.algorithm.display_name(),
             args.strategy.id(),
             args.timeout,
@@ -364,165 +255,22 @@ fn render_results(
         return Ok(());
     }
 
-    if !reports.is_empty() {
-        render::solve_table(&mut ctx.ui, &reports)?;
+    if !views.is_empty() {
+        render::solve_table(ctx.ui.out(), &theme, &views)?;
         render::solve_summary(
-            &mut ctx.ui,
+            ctx.ui.err(),
+            &theme,
             &SolveSummary {
-                processed: reports.len(),
+                processed: views.len(),
                 total,
-                solved: reports
+                solved: views.iter().filter(|view| view.outcome.is_solved()).count(),
+                expansions: views
                     .iter()
-                    .filter(|report| report.outcome.is_solved())
-                    .count(),
-                expansions: reports
-                    .iter()
-                    .filter_map(|report| report.outcome.stats().map(|stats| stats.expansions))
+                    .filter_map(|view| view.outcome.stats().map(|stats| stats.expansions))
                     .sum(),
                 elapsed,
             },
         )?;
     }
     Ok(())
-}
-
-/// The JSON body of the `solve` command.
-#[derive(Serialize)]
-struct Body<'a> {
-    results: Vec<ResultEntry<'a>>,
-    summary: Summary,
-}
-
-/// A level result in the JSON output.
-#[derive(Serialize)]
-struct ResultEntry<'a> {
-    index: usize,
-    title: &'a str,
-    status: &'static str,
-    metadata: &'a BTreeMap<String, String>,
-    solution: Option<Solution>,
-    search: Option<Search>,
-    error: Option<&'static str>,
-}
-
-/// A solution in the JSON output.
-#[derive(Serialize)]
-struct Solution {
-    lurd: String,
-    moves: usize,
-    pushes: usize,
-    box_lines: i32,
-    box_changes: i32,
-    pushing_sessions: i32,
-    player_lines: i32,
-}
-
-impl Solution {
-    fn from_actions(actions: &Actions) -> Self {
-        let secondary = actions.secondary_values();
-        Self {
-            lurd: actions.to_string(),
-            moves: actions.moves(),
-            pushes: actions.shifts(),
-            box_lines: secondary.box_lines,
-            box_changes: secondary.box_changes,
-            pushing_sessions: secondary.pushing_sessions,
-            player_lines: secondary.player_lines,
-        }
-    }
-}
-
-/// Search statistics in the JSON output.
-#[derive(Serialize)]
-struct Search {
-    algorithm: &'static str,
-    strategy: &'static str,
-    expansions: u64,
-    elapsed_ms: f64,
-}
-
-impl Search {
-    fn new(stats: SearchStats, algorithm: &'static str, strategy: &'static str) -> Self {
-        Self {
-            algorithm,
-            strategy,
-            expansions: stats.expansions,
-            elapsed_ms: json::elapsed_ms(stats.elapsed),
-        }
-    }
-}
-
-/// The summary of a run in the JSON output.
-#[derive(Serialize)]
-struct Summary {
-    levels: usize,
-    solved: usize,
-    elapsed_ms: f64,
-}
-
-fn build_body<'a>(args: &Args, processed: &'a [Processed<'_>], elapsed: Duration) -> Body<'a> {
-    let algorithm = args.algorithm.id();
-    let strategy = args.strategy.id();
-    let results = processed
-        .iter()
-        .map(|item| {
-            let (status, solution, search) = match &item.outcome {
-                SolveOutcome::AlreadySolved => (
-                    "solved",
-                    Some(Solution::from_actions(&Actions::new())),
-                    None,
-                ),
-                SolveOutcome::Solved { actions, stats } => (
-                    "solved",
-                    Some(Solution::from_actions(actions)),
-                    Some(Search::new(*stats, algorithm, strategy)),
-                ),
-                SolveOutcome::NoSolution { stats } => (
-                    "unsolved",
-                    None,
-                    Some(Search::new(*stats, algorithm, strategy)),
-                ),
-                SolveOutcome::Timeout { stats } => (
-                    "timeout",
-                    None,
-                    Some(Search::new(*stats, algorithm, strategy)),
-                ),
-            };
-            ResultEntry {
-                index: item.entry.number(),
-                title: &item.entry.title,
-                status,
-                metadata: item.entry.level.metadata(),
-                solution,
-                search,
-                error: None,
-            }
-        })
-        .collect();
-    Body {
-        results,
-        summary: Summary {
-            levels: processed.len(),
-            solved: processed
-                .iter()
-                .filter(|item| item.outcome.is_solved())
-                .count(),
-            elapsed_ms: json::elapsed_ms(elapsed),
-        },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_the_jobs_option() {
-        assert_eq!(resolve_jobs(1), 1);
-        assert_eq!(resolve_jobs(4), 4);
-        assert!(
-            resolve_jobs(0) >= 1,
-            "0 must resolve to a usable core count"
-        );
-    }
 }

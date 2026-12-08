@@ -12,13 +12,11 @@ use anyhow::Context as _;
 use ctrlc::Error as CtrlcError;
 
 use crate::{
-    cli::{Cli, Command, GlobalArgs},
+    cli::{Cli, Command, Format, GlobalArgs, ProgressChoice},
     commands::{search, solve},
+    core::Cancellation,
     error::{self, EXIT_INTERRUPT},
-    ui::{
-        Ui,
-        theme::{Glyphs, Theme},
-    },
+    ui::{ProgressMode, Ui, UiSettings, theme::Glyphs},
 };
 
 /// Runs the application and returns the process exit code.
@@ -66,35 +64,22 @@ impl Ctx {
     }
 }
 
-/// A cloneable flag signalling that the current operation should stop.
-#[derive(Clone, Debug, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
-
-impl Cancellation {
-    /// Requests that the running operations stop.
-    pub fn request(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-
-    /// Returns `true` if a stop was requested.
-    pub fn is_requested(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
 fn build_ui(global: &GlobalArgs) -> Ui {
-    let glyphs = if global.ascii {
-        Glyphs::Ascii
-    } else {
-        Glyphs::Unicode
-    };
-    Ui::stdout(
-        global.format,
-        global.verbose,
-        global.progress,
-        Theme::new(glyphs),
-        global.color.into(),
-    )
+    Ui::stdout(UiSettings {
+        json: global.format == Format::Json,
+        verbose: global.verbose,
+        progress: match global.progress {
+            ProgressChoice::Auto => ProgressMode::Auto,
+            ProgressChoice::Always => ProgressMode::Always,
+            ProgressChoice::Never => ProgressMode::Never,
+        },
+        color: global.color.into(),
+        glyphs: if global.ascii {
+            Glyphs::Ascii
+        } else {
+            Glyphs::Unicode
+        },
+    })
 }
 
 fn install_handler(cancel: &Cancellation) -> Result<(), CtrlcError> {
@@ -122,6 +107,7 @@ fn fail(error: &anyhow::Error, ui: &mut Ui) -> ExitCode {
     if error::is_broken_pipe(error) {
         return ExitCode::from(error::EXIT_SUCCESS);
     }
-    let _ = error::render(error, ui);
+    let theme = *ui.theme();
+    let _ = error::render(ui.err(), &theme, error);
     ExitCode::from(error::EXIT_ERROR)
 }

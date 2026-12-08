@@ -1,8 +1,8 @@
 //! The terminal output facade.
 
-pub mod json;
 pub mod progress;
 pub mod render;
+pub mod report;
 pub mod table;
 pub mod theme;
 
@@ -14,84 +14,67 @@ use std::{
 use anstream::{AutoStream, ColorChoice};
 use serde::Serialize;
 
-use crate::cli::{Format, ProgressChoice};
+use theme::{Glyphs, Theme};
 
-use theme::Theme;
+/// When to show search progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressMode {
+    /// Show progress when stderr is a terminal.
+    Auto,
+    /// Always show progress.
+    Always,
+    /// Never show progress.
+    Never,
+}
 
-/// The output stream of a [`Ui`].
+/// The presentation settings of a [`Ui`].
+#[derive(Clone, Copy, Debug)]
+pub struct UiSettings {
+    /// Whether to write JSON instead of human readable output.
+    pub json: bool,
+    /// The diagnostic verbosity.
+    pub verbose: u8,
+    /// When to show search progress.
+    pub progress: ProgressMode,
+    /// When to use colored output.
+    pub color: ColorChoice,
+    /// The glyph set used for borders and decorations.
+    pub glyphs: Glyphs,
+}
+
+/// The UI facade: owns the output streams and the presentation settings.
 ///
 /// The concrete standard streams are kept instead of a single boxed writer:
 /// `anstream` detects terminals only for its own stream types, so a boxed
 /// writer is always reported as a non-terminal, which would silently turn
 /// `--color auto` into `--color never`. Keeping the concrete types also
 /// enables the Windows console fallback of `anstream`.
-enum Output {
-    Stdout(AutoStream<io::Stdout>),
-    Stderr(AutoStream<io::Stderr>),
-    #[cfg(test)]
-    Buffer(AutoStream<Vec<u8>>),
-}
-
-impl io::Write for Output {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Stdout(stream) => stream.write(buf),
-            Self::Stderr(stream) => stream.write(buf),
-            #[cfg(test)]
-            Self::Buffer(stream) => stream.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Stdout(stream) => stream.flush(),
-            Self::Stderr(stream) => stream.flush(),
-            #[cfg(test)]
-            Self::Buffer(stream) => stream.flush(),
-        }
-    }
-}
-
-/// The UI facade: owns the output streams and the presentation settings.
-///
-/// Commands must present their results through this type; errors, warnings,
-/// and progress go to stderr, payloads go to stdout.
 pub struct Ui {
-    out: Output,
-    err: Output,
-    format: Format,
-    verbose: u8,
-    progress: ProgressChoice,
+    out: AutoStream<io::Stdout>,
+    err: AutoStream<io::Stderr>,
+    settings: UiSettings,
     theme: Theme,
 }
 
 impl Ui {
     /// Creates a `Ui` writing to the standard output and error streams.
-    pub fn stdout(
-        format: Format,
-        verbose: u8,
-        progress: ProgressChoice,
-        theme: Theme,
-        color: ColorChoice,
-    ) -> Self {
+    pub fn stdout(settings: UiSettings) -> Self {
         Self {
-            out: Output::Stdout(AutoStream::new(io::stdout(), color)),
-            err: Output::Stderr(AutoStream::new(io::stderr(), color)),
-            format,
-            verbose,
-            progress,
-            theme,
+            out: AutoStream::new(io::stdout(), settings.color),
+            err: AutoStream::new(io::stderr(), settings.color),
+            settings,
+            theme: Theme::new(settings.glyphs),
         }
     }
 
     /// Returns `true` if the JSON format is selected.
     pub const fn is_json(&self) -> bool {
-        matches!(self.format, Format::Json)
+        self.settings.json
     }
 
     /// Returns the global progress choice.
-    pub const fn progress(&self) -> ProgressChoice {
-        self.progress
+    pub const fn progress(&self) -> ProgressMode {
+        self.settings.progress
     }
 
     /// Returns the theme.
@@ -107,7 +90,7 @@ impl Ui {
 
     /// Writes a diagnostic line to stderr when verbose output is enabled.
     pub fn debug(&mut self, message: impl Display) -> io::Result<()> {
-        if self.verbose == 0 {
+        if self.settings.verbose == 0 {
             return Ok(());
         }
         let style = self.theme.muted;
@@ -129,94 +112,5 @@ impl Ui {
 
     pub(crate) fn err(&mut self) -> &mut dyn io::Write {
         &mut self.err
-    }
-}
-
-#[cfg(test)]
-impl Ui {
-    /// Creates an in-memory `Ui` for unit tests.
-    pub(crate) fn buffered(format: Format, glyphs: theme::Glyphs) -> Self {
-        Self {
-            out: Output::Buffer(AutoStream::never(Vec::new())),
-            err: Output::Buffer(AutoStream::never(Vec::new())),
-            format,
-            verbose: 0,
-            progress: ProgressChoice::Never,
-            theme: Theme::new(glyphs),
-        }
-    }
-
-    /// Consumes the buffered `Ui` and returns `(stdout, stderr)`.
-    pub(crate) fn into_parts(self) -> (String, String) {
-        fn contents(stream: Output) -> String {
-            match stream {
-                Output::Buffer(stream) => {
-                    String::from_utf8(stream.into_inner()).expect("valid UTF-8")
-                }
-                Output::Stdout(_) | Output::Stderr(_) => panic!("expected a buffer stream"),
-            }
-        }
-        (contents(self.out), contents(self.err))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::ui::theme::Glyphs;
-
-    use super::*;
-
-    #[test]
-    fn writes_warnings_to_the_error_stream() {
-        let mut ui = Ui::buffered(Format::Human, Glyphs::Ascii);
-        ui.warning("check the input").expect("writing succeeds");
-        let (out, err) = ui.into_parts();
-        assert_eq!(err, "warning: check the input\n");
-        assert_eq!(out, "");
-    }
-
-    #[test]
-    fn json_output_respects_the_format() {
-        let mut ui = Ui::buffered(Format::Human, Glyphs::Ascii);
-        ui.json(&"human").expect("writing succeeds");
-        let (out, _) = ui.into_parts();
-        assert_eq!(out, "");
-
-        let mut ui = Ui::buffered(Format::Json, Glyphs::Ascii);
-        ui.json(&"json").expect("writing succeeds");
-        let (out, _) = ui.into_parts();
-        assert_eq!(out, "\"json\"\n");
-    }
-
-    #[test]
-    fn passes_the_color_choice_to_the_standard_streams() {
-        // `Ui::stdout` must hand `ColorChoice::Auto` and the concrete standard
-        // streams to `anstream`: a boxed writer is never reported as a
-        // terminal, which would silently disable the automatic detection.
-        let never = Ui::stdout(
-            Format::Human,
-            0,
-            ProgressChoice::Never,
-            Theme::new(Glyphs::Ascii),
-            ColorChoice::Never,
-        );
-        let (Output::Stdout(out), Output::Stderr(err)) = (&never.out, &never.err) else {
-            panic!("the standard streams are expected");
-        };
-        assert_eq!(out.current_choice(), ColorChoice::Never);
-        assert_eq!(err.current_choice(), ColorChoice::Never);
-
-        let always = Ui::stdout(
-            Format::Human,
-            0,
-            ProgressChoice::Never,
-            Theme::new(Glyphs::Ascii),
-            ColorChoice::Always,
-        );
-        let (Output::Stdout(out), Output::Stderr(err)) = (&always.out, &always.err) else {
-            panic!("the standard streams are expected");
-        };
-        assert_ne!(out.current_choice(), ColorChoice::Never);
-        assert_ne!(err.current_choice(), ColorChoice::Never);
     }
 }

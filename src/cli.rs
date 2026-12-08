@@ -8,9 +8,23 @@ use clap::{
 
 use crate::commands::{search, solve};
 
+/// Returns the clap help styles, matching the application theme.
+const fn clap_styles() -> clap::builder::styling::Styles {
+    use clap::builder::styling::{AnsiColor, Effects, Styles};
+
+    Styles::styled()
+        .header(AnsiColor::Green.on_default().effects(Effects::BOLD))
+        .usage(AnsiColor::Green.on_default().effects(Effects::BOLD))
+        .literal(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+        .placeholder(AnsiColor::Cyan.on_default())
+        .error(AnsiColor::Red.on_default().effects(Effects::BOLD))
+        .valid(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+        .invalid(AnsiColor::Yellow.on_default().effects(Effects::BOLD))
+}
+
 /// A command line tool for the soukoban library.
 #[derive(clap::Parser)]
-#[command(name = "soukoban", version, styles = crate::ui::theme::clap_styles())]
+#[command(name = "soukoban", version, styles = clap_styles())]
 pub struct Cli {
     #[command(flatten)]
     pub global: GlobalArgs,

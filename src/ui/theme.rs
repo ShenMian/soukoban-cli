@@ -141,20 +141,6 @@ impl Theme {
     }
 }
 
-/// Returns the clap help styles, matching the application theme.
-pub const fn clap_styles() -> clap::builder::styling::Styles {
-    use clap::builder::styling::{AnsiColor, Effects, Styles};
-
-    Styles::styled()
-        .header(AnsiColor::Green.on_default().effects(Effects::BOLD))
-        .usage(AnsiColor::Green.on_default().effects(Effects::BOLD))
-        .literal(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
-        .placeholder(AnsiColor::Cyan.on_default())
-        .error(AnsiColor::Red.on_default().effects(Effects::BOLD))
-        .valid(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
-        .invalid(AnsiColor::Yellow.on_default().effects(Effects::BOLD))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,77 +1,31 @@
-//! Rendering of solve results.
+//! Rendering of command results.
 
-use std::{io, time::Duration};
+use std::{collections::BTreeMap, io, time::Duration};
 
 use anstyle::Style;
 use soukoban::{prelude::*, run_length::rle_encode};
 
-use crate::ui::{
-    Ui,
-    progress::format_count,
-    table::{self, Align, Cell, Column, Table},
-    theme::Theme,
+use crate::{
+    core::{describe_count, solve::SolveStatus},
+    ui::{
+        progress::format_count,
+        table::{self, Align, Cell, Column, Table},
+        theme::Theme,
+    },
 };
 
-/// The outcome of solving a single level.
-#[derive(Clone, Debug)]
-pub enum SolveOutcome {
-    /// The level was already solved before the search started.
-    AlreadySolved,
-    /// A solution was found.
-    Solved {
-        /// The solution actions.
-        actions: Actions,
-        /// The search statistics.
-        stats: SearchStats,
-    },
-    /// The search proved that there is no solution.
-    NoSolution {
-        /// The search statistics.
-        stats: SearchStats,
-    },
-    /// The search was stopped because the time limit was reached.
-    Timeout {
-        /// The search statistics.
-        stats: SearchStats,
-    },
-}
-
-impl SolveOutcome {
-    /// Returns `true` if the level is solved, whether before or during search.
-    pub const fn is_solved(&self) -> bool {
-        matches!(self, Self::AlreadySolved | Self::Solved { .. })
-    }
-
-    /// Returns the search statistics if a search was performed.
-    pub const fn stats(&self) -> Option<SearchStats> {
-        match self {
-            Self::AlreadySolved => None,
-            Self::Solved { stats, .. } | Self::NoSolution { stats } | Self::Timeout { stats } => {
-                Some(*stats)
-            }
-        }
-    }
-}
-
-/// Statistics of a level search.
-#[derive(Clone, Copy, Debug)]
-pub struct SearchStats {
-    /// The number of nodes expanded by the search.
-    pub expansions: u64,
-    /// The wall clock time the search took.
-    pub elapsed: Duration,
-}
-
-/// Presentation data of a single level.
-pub struct LevelReport<'a> {
+/// Presentation data of a solved level.
+pub struct SolveView<'a> {
     /// The 1-based number of the level in the input.
     pub number: usize,
     /// The display title of the level.
     pub title: &'a str,
     /// The initial map of the level.
     pub map: &'a Map,
+    /// The metadata of the level.
+    pub metadata: &'a BTreeMap<String, String>,
     /// The outcome of solving the level.
-    pub outcome: &'a SolveOutcome,
+    pub outcome: &'a SolveStatus,
 }
 
 /// Summary of a batch run.
@@ -90,15 +44,14 @@ pub struct SolveSummary {
 
 /// Writes the detailed view of a single level to stdout.
 pub fn solve_detail(
-    ui: &mut Ui,
-    report: &LevelReport<'_>,
+    writer: &mut dyn io::Write,
+    theme: &Theme,
+    report: &SolveView<'_>,
     algorithm: &str,
     strategy: &str,
     budget: Option<Duration>,
 ) -> io::Result<()> {
-    let theme = *ui.theme();
     let sep = theme.glyphs.separator;
-    let writer = ui.out();
 
     write!(writer, "{s}{}{s:#}", report.title, s = theme.title)?;
     writeln!(
@@ -107,10 +60,10 @@ pub fn solve_detail(
         s = theme.muted,
     )?;
 
-    write_map_block(writer, report.map, &theme)?;
+    write_map_block(writer, report.map, theme)?;
 
     match report.outcome {
-        SolveOutcome::AlreadySolved => {
+        SolveStatus::AlreadySolved => {
             writeln!(
                 writer,
                 "{s}{}{s:#} already solved",
@@ -118,7 +71,7 @@ pub fn solve_detail(
                 s = theme.success_muted
             )?;
         }
-        SolveOutcome::Solved { actions, stats } => {
+        SolveStatus::Solved { actions, stats } => {
             writeln!(
                 writer,
                 "{s}{}{s:#} solved in {}{sep}{}{sep}{}",
@@ -141,11 +94,11 @@ pub fn solve_detail(
             writeln!(
                 writer,
                 "{s}{}{s:#}",
-                encode_actions(actions),
+                rle_encode(&actions.to_string()).expect("actions contain no digits"),
                 s = theme.value
             )?;
         }
-        SolveOutcome::NoSolution { .. } => {
+        SolveStatus::NoSolution { .. } => {
             writeln!(
                 writer,
                 "{s}{}{s:#} no solution",
@@ -153,7 +106,7 @@ pub fn solve_detail(
                 s = theme.error
             )?;
         }
-        SolveOutcome::Timeout { stats } => {
+        SolveStatus::Timeout { stats } => {
             let budget = budget.map_or_else(|| format_elapsed(stats.elapsed), format_budget);
             writeln!(
                 writer,
@@ -167,11 +120,14 @@ pub fn solve_detail(
 }
 
 /// Writes the batch result table to stdout.
-pub fn solve_table(ui: &mut Ui, reports: &[LevelReport<'_>]) -> io::Result<()> {
+pub fn solve_table(
+    writer: &mut dyn io::Write,
+    theme: &Theme,
+    reports: &[SolveView<'_>],
+) -> io::Result<()> {
     if reports.is_empty() {
         return Ok(());
     }
-    let theme = *ui.theme();
     let mut table = Table::new([
         Column::new("#", Align::Right),
         Column::new("Title", Align::Left).shrinkable(),
@@ -183,22 +139,22 @@ pub fn solve_table(ui: &mut Ui, reports: &[LevelReport<'_>]) -> io::Result<()> {
     ]);
     for report in reports {
         let (status_text, status_style, pushes, moves) = match report.outcome {
-            SolveOutcome::AlreadySolved => (
+            SolveStatus::AlreadySolved => (
                 "already solved",
                 theme.success_muted,
                 "-".to_string(),
                 "-".to_string(),
             ),
-            SolveOutcome::Solved { actions, .. } => (
+            SolveStatus::Solved { actions, .. } => (
                 "solved",
                 theme.success,
                 actions.shifts().to_string(),
                 actions.moves().to_string(),
             ),
-            SolveOutcome::NoSolution { .. } => {
+            SolveStatus::NoSolution { .. } => {
                 ("unsolved", theme.error, "-".to_string(), "-".to_string())
             }
-            SolveOutcome::Timeout { .. } => {
+            SolveStatus::Timeout { .. } => {
                 ("timeout", theme.warning, "-".to_string(), "-".to_string())
             }
         };
@@ -215,16 +171,20 @@ pub fn solve_table(ui: &mut Ui, reports: &[LevelReport<'_>]) -> io::Result<()> {
             Cell::new(time),
         ]);
     }
-    table.render(ui, table::terminal_width())
+    table.render(writer, theme, table::terminal_width())
 }
 
 /// Writes the summary line of a batch run to stderr.
-pub fn solve_summary(ui: &mut Ui, summary: &SolveSummary) -> io::Result<()> {
+pub fn solve_summary(
+    writer: &mut dyn io::Write,
+    theme: &Theme,
+    summary: &SolveSummary,
+) -> io::Result<()> {
     if summary.processed == 0 {
         return Ok(());
     }
-    let style = ui.theme().muted;
-    let sep = ui.theme().glyphs.separator;
+    let style = theme.muted;
+    let sep = theme.glyphs.separator;
     let levels = if summary.processed < summary.total {
         format!("{} of {} levels", summary.processed, summary.total)
     } else {
@@ -235,7 +195,7 @@ pub fn solve_summary(ui: &mut Ui, summary: &SolveSummary) -> io::Result<()> {
         u32::try_from(summary.processed).map_or(Duration::ZERO, |count| summary.elapsed / count);
     let nodes = summary.expansions / summary.processed as u64;
     writeln!(
-        ui.err(),
+        writer,
         "{style}{levels}{sep}{} solved{sep}{}{sep}avg {}/level{sep}avg {} nodes/level{style:#}",
         summary.solved,
         format_elapsed(summary.elapsed),
@@ -308,22 +268,6 @@ fn tile_display(tiles: Tiles, theme: &Theme) -> Option<(char, Style)> {
     }
 }
 
-/// Formats a count with a singular or plural noun.
-pub fn describe_count(count: usize, singular: &str, plural: &str) -> String {
-    if count == 1 {
-        format!("{count} {singular}")
-    } else {
-        format!("{count} {plural}")
-    }
-}
-
-/// Encodes the actions of a level with run-length encoding.
-///
-/// Actions only consist of `LURD`, so the encoder cannot fail.
-fn encode_actions(actions: &Actions) -> String {
-    rle_encode(&actions.to_string()).expect("actions contain no digits")
-}
-
 /// Formats an elapsed time for human readable output.
 pub fn format_elapsed(duration: Duration) -> String {
     let tenths_ms = (duration.as_nanos() + 50_000) / 100_000;
@@ -361,7 +305,7 @@ pub fn format_budget(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cli::Format, ui::theme::Glyphs};
+    use crate::ui::theme::Glyphs;
 
     #[test]
     fn renders_empty_tiles_as_spaces() {
@@ -401,17 +345,12 @@ mod tests {
     }
 
     #[test]
-    fn describes_counts() {
-        assert_eq!(describe_count(1, "push", "pushes"), "1 push");
-        assert_eq!(describe_count(0, "push", "pushes"), "0 pushes");
-        assert_eq!(describe_count(12, "move", "moves"), "12 moves");
-    }
-
-    #[test]
     fn summary_handles_empty_runs_and_ascii_separators() {
-        let mut ui = Ui::buffered(Format::Human, Glyphs::Ascii);
+        let mut buffer = Vec::new();
+        let theme = Theme::new(Glyphs::Ascii);
         solve_summary(
-            &mut ui,
+            &mut buffer,
+            &theme,
             &SolveSummary {
                 processed: 0,
                 total: 3,
@@ -422,7 +361,8 @@ mod tests {
         )
         .expect("empty summary succeeds");
         solve_summary(
-            &mut ui,
+            &mut buffer,
+            &theme,
             &SolveSummary {
                 processed: 2,
                 total: 5,
@@ -432,7 +372,7 @@ mod tests {
             },
         )
         .expect("summary succeeds");
-        let (_, err) = ui.into_parts();
+        let err = String::from_utf8(buffer).expect("valid UTF-8");
         assert!(
             err.is_ascii(),
             "ASCII summary must contain only ASCII: {err}"

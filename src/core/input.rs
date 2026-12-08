@@ -10,10 +10,7 @@ use std::{
 use anyhow::Context as _;
 use soukoban::prelude::*;
 
-use crate::{
-    error::{Result, with_hint},
-    ui::render::describe_count,
-};
+use crate::core::{describe_count, with_hint};
 
 /// A level input source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +51,7 @@ impl From<&str> for Input {
 }
 
 /// Reads an input source into a string.
-pub fn read(input: &Input) -> Result<String> {
+pub fn read(input: &Input) -> anyhow::Result<String> {
     match input {
         Input::Stdin => {
             let mut text = String::new();
@@ -90,7 +87,7 @@ impl SelectedLevel {
 }
 
 /// Reads `input`, resolves `spec`, and parses every selected level.
-pub fn load_levels(input: &Input, spec: &LevelSpec) -> Result<Vec<SelectedLevel>> {
+pub fn load_levels(input: &Input, spec: &LevelSpec) -> anyhow::Result<Vec<SelectedLevel>> {
     let text = read(input)?;
     let name = input.display_name();
     let count = Level::load_from_str(&text).count();

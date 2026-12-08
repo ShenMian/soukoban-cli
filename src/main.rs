@@ -5,8 +5,8 @@ use std::process::ExitCode;
 mod app;
 mod cli;
 mod commands;
+mod core;
 mod error;
-mod input;
 mod ui;
 
 fn main() -> ExitCode {

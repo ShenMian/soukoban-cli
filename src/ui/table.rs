@@ -6,7 +6,7 @@ use anstyle::Style;
 use console::Term;
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
-use super::{Ui, theme::Theme};
+use super::theme::Theme;
 
 /// The number of spaces between two columns.
 const COLUMN_GAP: usize = 2;
@@ -97,12 +97,15 @@ impl Table {
         self.rows.push(row);
     }
 
-    /// Renders the table to stdout, truncated to `max_width` columns.
-    pub fn render(&self, ui: &mut Ui, max_width: usize) -> io::Result<()> {
-        let theme = *ui.theme();
-        let rows = self.layout(max_width, &theme);
+    /// Renders the table, truncated to `max_width` columns.
+    pub fn render(
+        &self,
+        writer: &mut dyn io::Write,
+        theme: &Theme,
+        max_width: usize,
+    ) -> io::Result<()> {
+        let rows = self.layout(max_width, theme);
         let gap = " ".repeat(COLUMN_GAP);
-        let writer = ui.out();
         for row in &rows {
             let mut first = true;
             for cell in row {
@@ -127,10 +130,10 @@ impl Table {
             .iter()
             .enumerate()
             .map(|(index, column)| {
-                let header = display_width(column.header);
+                let header = column.header.width();
                 self.rows
                     .iter()
-                    .map(|row| display_width(&row[index].text))
+                    .map(|row| row[index].text.width())
                     .fold(header, usize::max)
             })
             .collect();
@@ -198,15 +201,10 @@ fn shrink_to_fit(columns: &[Column], widths: &mut [usize], max_width: usize) {
     }
 }
 
-/// Returns the display width of a string in terminal columns.
-fn display_width(text: &str) -> usize {
-    text.width()
-}
-
 /// Pads or truncates `text` to exactly `width` display columns.
 fn pad(text: &str, width: usize, align: Align, ellipsis: &str) -> String {
     let text = truncate(text, width, ellipsis);
-    let padding = width.saturating_sub(display_width(&text));
+    let padding = width.saturating_sub(text.width());
     match align {
         Align::Left => format!("{text}{}", " ".repeat(padding)),
         Align::Right => format!("{}{text}", " ".repeat(padding)),
@@ -215,10 +213,10 @@ fn pad(text: &str, width: usize, align: Align, ellipsis: &str) -> String {
 
 /// Truncates `text` to `width` display columns, appending `ellipsis`.
 fn truncate(text: &str, width: usize, ellipsis: &str) -> String {
-    if display_width(text) <= width {
+    if text.width() <= width {
         return text.to_string();
     }
-    let ellipsis_width = display_width(ellipsis);
+    let ellipsis_width = ellipsis.width();
     if width <= ellipsis_width {
         return take_width(ellipsis, width);
     }
@@ -292,10 +290,7 @@ mod tests {
     fn truncates_shrinkable_columns() {
         let lines = rows(&sample_table(), 24);
         for line in &lines {
-            assert!(
-                display_width(line) <= 24,
-                "line `{line}` exceeds the width limit"
-            );
+            assert!(line.width() <= 24, "line `{line}` exceeds the width limit");
         }
         assert!(lines[0].contains('…'));
         assert!(lines[2].contains('…'));
