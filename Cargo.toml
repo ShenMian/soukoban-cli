@@ -33,6 +33,8 @@ assert_cmd = "2"
 insta = { version = "1", features = ["filters"] }
 
 [lints.rust]
+missing_debug_implementations = "warn"
+missing_docs = "warn"
 unsafe_code = "forbid"
 
 [lints.clippy]
