@@ -139,6 +139,11 @@ impl Theme {
             },
         }
     }
+
+    /// Returns `true` if ASCII glyphs are used.
+    pub const fn is_ascii(&self) -> bool {
+        self.glyphs.top_left == ASCII.top_left
+    }
 }
 
 #[cfg(test)]

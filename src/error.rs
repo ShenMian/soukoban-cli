@@ -1,6 +1,10 @@
 //! Error wrapping, rendering, and process exit codes.
 
+mod diagnostic;
+
 use std::io;
+
+use soukoban::prelude::ParseLevelError;
 
 use crate::{core::WithHint, ui::theme::Theme};
 
@@ -16,6 +20,19 @@ pub type Result<T> = anyhow::Result<T>;
 
 /// Renders an error chain to `writer`.
 pub fn render(writer: &mut dyn io::Write, theme: &Theme, error: &anyhow::Error) -> io::Result<()> {
+    let head = error
+        .chain()
+        .next()
+        .map_or_else(|| "unknown error".to_string(), ToString::to_string);
+
+    if let Some(parse) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ParseLevelError>())
+        && let Some(invalid) = diagnostic::invalid_character(parse)
+    {
+        return diagnostic::render(writer, theme, &head, &invalid);
+    }
+
     let style = theme.error;
     let label = theme.label;
     let accent = theme.accent;
@@ -25,12 +42,8 @@ pub fn render(writer: &mut dyn io::Write, theme: &Theme, error: &anyhow::Error) 
         .find_map(|cause| cause.downcast_ref::<WithHint>())
         .map(WithHint::hint);
 
-    let mut chain = error.chain();
-    let head = chain
-        .next()
-        .map_or_else(|| "unknown error".to_string(), ToString::to_string);
     writeln!(writer, "{style}error{style:#}: {head}")?;
-    for cause in chain {
+    for cause in error.chain().skip(1) {
         writeln!(writer, "  {label}caused by{label:#}: {cause}")?;
     }
     if let Some(hint) = hint {
