@@ -228,7 +228,7 @@ fn invalid_queries_are_reported() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("error: failed to parse level 1 of `invalid.xsb`"));
-    assert!(stderr.contains("caused by: mismatch between number of boxes and goals"));
+    assert!(stderr.contains("caused by: mismatch between number of boxes (1) and goals (4)"));
 }
 
 #[test]
